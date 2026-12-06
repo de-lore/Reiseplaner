@@ -590,7 +590,10 @@ const DEFAULT_CHECKLIST = [
         applyBookingParse(text, geo, `PDF: ${file.name}`);
       } catch (err) {
         console.error('[PDF-Import]', err);
-        showAppAlert(`Das PDF konnte nicht gelesen werden: ${err.message || err}. Für den ersten Import wird eine Internetverbindung benötigt, damit PDF.js geladen werden kann.`, "PDF-Import fehlgeschlagen");
+        const recoveryHint = offlineAssetsReady
+          ? 'Das Offline-Paket ist bereit. Prüfe, ob die PDF-Datei lesbar ist.'
+          : 'PDF.js wird lokal geladen. Falls das Offline-Paket noch nicht bereit ist, öffne die App online, bis „Offline bereit“ angezeigt wird. Prüfe auch, ob die PDF-Datei lesbar ist.';
+        showAppAlert(`PDF-Import fehlgeschlagen: ${err.message || err}. ${recoveryHint}`, "PDF-Import fehlgeschlagen");
       } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = btnHtml; }
       }
@@ -1177,7 +1180,7 @@ const DEFAULT_CHECKLIST = [
             serviceWorkerPageReloaded = true;
             window.location.reload();
           });
-          navigator.serviceWorker.register('sw.js?v=2.71', { updateViaCache: 'none' })
+          navigator.serviceWorker.register('sw.js?v=2.72', { updateViaCache: 'none' })
             .then(registration => {
               // Prüfe den vorhandenen aktiven Worker sofort; ein Update darf offline warten.
               try { registration.update().catch(() => {}); } catch {}
