@@ -821,6 +821,17 @@ const DEFAULT_CHECKLIST = [
     // --- LOGIK UNTERKÜNFTE & STATI ---
     const getLodgingsForDay = d => d && tripData.lodgings ? tripData.lodgings.filter(l => l.checkIn <= d && d < l.checkOut).sort((a, b) => Number(Boolean(a.secondary)) - Number(Boolean(b.secondary))) : [];
     const getLodgingForDay = d => getLodgingsForDay(d)[0] || null;
+    function promoteOrphanedSecondaryLodgings(lodgings = []) {
+      const primaries = lodgings.filter(lodging => !lodging.secondary);
+      for (const lodging of lodgings) {
+        if (!lodging.secondary) continue;
+        const hasPrimaryOverlap = primaries.some(primary => lodging.checkIn < primary.checkOut && primary.checkIn < lodging.checkOut);
+        if (!hasPrimaryOverlap) {
+          lodging.secondary = false;
+          primaries.push(lodging);
+        }
+      }
+    }
     const hasFixedLodging = day => (tripData.lodgings || []).some(l => l.checkIn <= day?.date && day?.date < l.checkOut && ['gebucht', 'bezahlt', 'reserviert'].includes((l.status || '').toLowerCase()));
     const isDayNoLodging = d => Boolean(d?.noLodgingNeeded);
     const isDayBooked = d => isDayNoLodging(d) || getLodgingsForDay(d?.date).some(l => ['gebucht', 'bezahlt', 'reserviert'].includes((l.status || '').toLowerCase()));
@@ -1036,6 +1047,7 @@ const DEFAULT_CHECKLIST = [
       }
       const idx = tripData.lodgings.findIndex(it => it.id === id);
       if (idx !== -1) tripData.lodgings[idx] = obj; else tripData.lodgings.push(obj);
+      promoteOrphanedSecondaryLodgings(tripData.lodgings);
 
       closeLodgingModal(); recordChangeForReminder(); saveToStorage();
       renderLodgingsTab(); renderDays(); updateStats();
@@ -1046,6 +1058,7 @@ const DEFAULT_CHECKLIST = [
       const id = document.getElementById('modalLodgingId').value;
       if (!id || !await showAppConfirm("Unterkunft wirklich löschen?", { title: "Löschen", variant: "danger", icon: "fa-trash-can" })) return;
       tripData.lodgings = (tripData.lodgings || []).filter(it => it.id !== id);
+      promoteOrphanedSecondaryLodgings(tripData.lodgings);
       closeLodgingModal(); recordChangeForReminder(); saveToStorage();
       renderLodgingsTab(); renderDays(); updateStats();
       showToast("Unterkunft entfernt");
@@ -1180,7 +1193,7 @@ const DEFAULT_CHECKLIST = [
             serviceWorkerPageReloaded = true;
             window.location.reload();
           });
-          navigator.serviceWorker.register('sw.js?v=2.72', { updateViaCache: 'none' })
+          navigator.serviceWorker.register('sw.js?v=2.73', { updateViaCache: 'none' })
             .then(registration => {
               // Prüfe den vorhandenen aktiven Worker sofort; ein Update darf offline warten.
               try { registration.update().catch(() => {}); } catch {}
@@ -2178,6 +2191,7 @@ const DEFAULT_CHECKLIST = [
       tripData.checklist = tripData.checklist || DEFAULT_CHECKLIST.map(t => ({ text: t, done: false }));
       tripData.lodgings = tripData.lodgings || [];
       tripData.lodgings = tripData.lodgings.map(lodging => ({ ...lodging, attachments: Array.isArray(lodging.attachments) ? lodging.attachments.filter(id => typeof id === 'string') : [] }));
+      promoteOrphanedSecondaryLodgings(tripData.lodgings);
       tripData.days = tripData.days || [];
 
       if (tripData.lodgings.length === 0 && tripData.days.some(d => d.lodging && (d.lodging.name || d.lodging.price))) {
@@ -3327,6 +3341,7 @@ const DEFAULT_CHECKLIST = [
       let grand = 0, grandPaid = 0, sLodg = 0, sTr = 0, sAct = 0;
 
       (tripData.lodgings || []).forEach(l => {
+        if (l.secondary) return;
         const c = parseFlexibleNumber(l.totalPrice);
         sLodg += c; grand += c;
         if (['gebucht', 'bezahlt'].includes((l.status || '').toLowerCase())) grandPaid += c;

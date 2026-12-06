@@ -1,4 +1,4 @@
-const CACHE_NAME = 'reiseplaner-pro-v2.72';
+const CACHE_NAME = 'reiseplaner-pro-v2.73';
 
 const OFFLINE_ASSETS = [
   './',
