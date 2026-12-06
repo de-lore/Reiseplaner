@@ -1177,7 +1177,7 @@ const DEFAULT_CHECKLIST = [
             serviceWorkerPageReloaded = true;
             window.location.reload();
           });
-          navigator.serviceWorker.register('sw.js?v=2.70', { updateViaCache: 'none' })
+          navigator.serviceWorker.register('sw.js?v=2.71', { updateViaCache: 'none' })
             .then(registration => {
               // Prüfe den vorhandenen aktiven Worker sofort; ein Update darf offline warten.
               try { registration.update().catch(() => {}); } catch {}
@@ -3024,11 +3024,11 @@ const DEFAULT_CHECKLIST = [
         const action = actionEl.getAttribute('data-action');
         const dayIdx = Number.parseInt(actionEl.getAttribute('data-day-index'), 10);
         const itemIdx = Number.parseInt(actionEl.getAttribute('data-item-index'), 10);
-        if (action === 'open-lightbox' && Number.isInteger(dayIdx)) openLightbox(actionEl.getAttribute('data-media-id'), dayIdx);
-        else if (action === 'open-pdf') openPdfAttachment(actionEl.getAttribute('data-media-id'), actionEl.getAttribute('data-file-name'));
-        else if (action === 'rename-attachment' && Number.isInteger(dayIdx) && Number.isInteger(itemIdx)) renameDayAttachment(dayIdx, itemIdx);
-        else if (action === 'delete-attachment' && Number.isInteger(dayIdx) && Number.isInteger(itemIdx)) deleteDayAttachment(dayIdx, itemIdx);
-        else if (action !== 'edit-lodging') return;
+        if (action === 'open-lightbox' && Number.isInteger(dayIdx)) { openLightbox(actionEl.getAttribute('data-media-id'), dayIdx); return; }
+        if (action === 'open-pdf') { openPdfAttachment(actionEl.getAttribute('data-media-id'), actionEl.getAttribute('data-file-name')); return; }
+        if (action === 'rename-attachment' && Number.isInteger(dayIdx) && Number.isInteger(itemIdx)) { renameDayAttachment(dayIdx, itemIdx); return; }
+        if (action === 'delete-attachment' && Number.isInteger(dayIdx) && Number.isInteger(itemIdx)) { deleteDayAttachment(dayIdx, itemIdx); return; }
+        if (action !== 'edit-lodging') return;
         const id = actionEl.getAttribute('data-lodging-id');
         if (id) openLodgingModal(id);
       });
