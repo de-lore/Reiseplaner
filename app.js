@@ -1193,7 +1193,7 @@ const DEFAULT_CHECKLIST = [
             serviceWorkerPageReloaded = true;
             window.location.reload();
           });
-          navigator.serviceWorker.register('sw.js?v=2.73', { updateViaCache: 'none' })
+          navigator.serviceWorker.register('sw.js?v=2.74', { updateViaCache: 'none' })
             .then(registration => {
               // Prüfe den vorhandenen aktiven Worker sofort; ein Update darf offline warten.
               try { registration.update().catch(() => {}); } catch {}
@@ -2642,7 +2642,6 @@ const DEFAULT_CHECKLIST = [
 
       const today = getTodayIso(); let matches = 0;
       tripData.days.forEach((day, idx) => {
-        const l = getLodgingForDay(day.date);
         const fMap = {
           all: true, booked_lodging: isDayBooked(day), open_lodging: !isDayBooked(day) && !isDayNoLodging(day),
           booked_flights: day.transports?.some(t => isFlight(t) && isStatusFixed(t.costStatus)),
@@ -2653,7 +2652,8 @@ const DEFAULT_CHECKLIST = [
         if (!fMap[currentFilter]) return;
 
         if (searchQuery) {
-          const hay = [day.location, l?.name, l?.address, day.notes, ...(day.transports || []).map(t => `${t.title} ${t.hint}`), ...(day.activities || []).map(a => `${a.title} ${a.hint}`), ...(day.images || []).map(i => i.name)].join(' ').toLowerCase();
+          const lodgingSearchFields = getLodgingsForDay(day.date).flatMap(lodging => [lodging.name, lodging.address, lodging.notes]);
+          const hay = [day.location, ...lodgingSearchFields, day.notes, ...(day.transports || []).map(t => `${t.title} ${t.hint}`), ...(day.activities || []).map(a => `${a.title} ${a.hint}`), ...(day.images || []).map(i => i.name)].join(' ').toLowerCase();
           if (!hay.includes(searchQuery)) return;
         }
 
@@ -2930,11 +2930,11 @@ const DEFAULT_CHECKLIST = [
           </div>
 
           <div class="flex flex-1 min-w-[190px] flex-wrap items-center gap-1 sm:gap-1.5">
-            <button type="button" title="Tag löschen" aria-label="Tag löschen" data-action="delete-day" data-day-index="${index}" class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-800 text-rose-600 hover:bg-rose-50 dark:bg-slate-800 dark:text-rose-300 dark:hover:text-rose-200 dark:hover:bg-rose-950/50 flex items-center justify-center no-print"><i class="fa-solid fa-trash-can text-xs pointer-events-none"></i></button>
-            <button type="button" title="Tag einfügen" aria-label="Tag einfügen" data-action="insert-day" data-day-index="${index}" class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-indigo-600 hover:bg-indigo-50 dark:bg-slate-800 dark:text-indigo-300 dark:hover:text-indigo-200 dark:hover:bg-indigo-950/60 flex items-center justify-center no-print"><i class="fa-solid fa-calendar-plus text-xs pointer-events-none"></i></button>
+            <button type="button" title="Tag löschen" aria-label="Tag löschen" data-action="delete-day" data-day-index="${index}" class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-800 text-rose-600 hover:bg-rose-50 dark:text-rose-300 dark:hover:text-rose-200 dark:hover:bg-rose-950/50 flex items-center justify-center no-print"><i class="fa-solid fa-trash-can text-xs pointer-events-none"></i></button>
+            <button type="button" title="Tag einfügen" aria-label="Tag einfügen" data-action="insert-day" data-day-index="${index}" class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-indigo-600 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:text-indigo-200 dark:hover:bg-indigo-950/60 flex items-center justify-center no-print"><i class="fa-solid fa-calendar-plus text-xs pointer-events-none"></i></button>
             <button type="button" title="Tag nach oben tauschen" aria-label="Tag nach oben tauschen" data-action="swap-day-prev" data-day-index="${index}" ${!canSwapPrev ? 'disabled' : ''} class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center transition no-print ${canSwapPrev ? 'text-slate-600 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400' : 'text-slate-300 dark:text-slate-600 cursor-not-allowed'}"><i class="fa-solid fa-arrow-up text-xs pointer-events-none"></i></button>
             <button type="button" title="Tag nach unten tauschen" aria-label="Tag nach unten tauschen" data-action="swap-day-next" data-day-index="${index}" ${!canSwapNext ? 'disabled' : ''} class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center transition no-print ${canSwapNext ? 'text-slate-600 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400' : 'text-slate-300 dark:text-slate-600 cursor-not-allowed'}"><i class="fa-solid fa-arrow-down text-xs pointer-events-none"></i></button>
-            <button type="button" title="Tagesansicht zuklappen" aria-label="Tagesansicht zuklappen" data-action="toggle-collapse" data-day-index="${index}" class="day-action-button ml-auto w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-slate-700 hover:bg-slate-100 hover:text-slate-900 dark:bg-slate-800 dark:text-slate-300 dark:hover:text-white dark:hover:bg-slate-700 flex items-center justify-center no-print"><i class="fa-solid fa-chevron-up text-xs pointer-events-none"></i></button>
+            <button type="button" title="Tagesansicht zuklappen" aria-label="Tagesansicht zuklappen" data-action="toggle-collapse" data-day-index="${index}" class="day-action-button ml-auto w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-slate-700 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white dark:hover:bg-slate-700 flex items-center justify-center no-print"><i class="fa-solid fa-chevron-up text-xs pointer-events-none"></i></button>
           </div>
 
           <div class="w-full min-w-0">
