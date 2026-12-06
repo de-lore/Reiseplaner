@@ -24,6 +24,8 @@ const DEFAULT_CHECKLIST = [
     let currentLightboxList = [], currentLightboxIndex = 0, touchStartX = 0, touchStartY = 0;
     let unsavedChangesCount = 0, lastExportTimestamp = Date.now(), hasJsonSnapshot = false;
     let saveStatusState = 'ready', saveFailureNotified = false, storageQuotaWarning = false, storageQuotaWarned = false, lastStorageEstimateAt = 0;
+    let latestSnapshotSavedAt = 0, snapshotSaveFailureNotified = false;
+    const TRIP_SNAPSHOT_KEY = 'reiseplaner_pro_trip_snapshot_v1';
     const OFFLINE_READY_KEY = 'reiseplaner_pro_offline_ready_v1';
     let offlineAssetsReady = (() => { try { return localStorage.getItem(OFFLINE_READY_KEY) === 'true'; } catch { return false; } })();
     let offlineAssetsLabel = offlineAssetsReady ? 'Offline bereit' : 'Offline-Paket wird eingerichtet';
@@ -697,6 +699,9 @@ const DEFAULT_CHECKLIST = [
 
     const tripsGet = k => dbOp(TRIPS_STORE, 'readonly', s => s.get(k), null);
     const tripsSet = (k, v) => dbOp(TRIPS_STORE, 'readwrite', s => s.put(v, k), false);
+    async function writeTripDataRecord(data, savedAt) {
+      return dbOp(TRIPS_STORE, 'readwrite', s => s.put({ format: 'reiseplaner-trip-record-v1', savedAt, data }, 'trip_data'), false);
+    }
     const mediaStorePut = async (id, blob, name, type, size) => {
       const saved = await dbOp(MEDIA_STORE, 'readwrite', s => s.put({ id, blob, name, type, size, createdAt: Date.now() }), false);
       if (saved) checkStorageCapacity(true);
@@ -1215,8 +1220,9 @@ const DEFAULT_CHECKLIST = [
     }
 
     function flushPendingSave() {
-      if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null; return persistTripData(); }
-      return Promise.resolve(true);
+      if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null; }
+      const savedAt = writeTripSnapshot();
+      return persistTripData(savedAt);
     }
 
     function setupLifecycleSaveFlush() {
@@ -2200,9 +2206,49 @@ const DEFAULT_CHECKLIST = [
       });
     }
 
-    async function persistTripData() {
+    function createTextOnlyTripSnapshot() {
+      const data = JSON.parse(JSON.stringify(tripData));
+      for (const day of data.days || []) {
+        day.images = (day.images || []).map(image => {
+          if (!image || typeof image !== 'object') return image;
+          const { data: _mediaData, ...metadata } = image;
+          return metadata;
+        });
+      }
+      return data;
+    }
+
+    function writeTripSnapshot() {
+      const savedAt = Math.max(Date.now(), latestSnapshotSavedAt + 1);
+      latestSnapshotSavedAt = savedAt;
+      try {
+        localStorage.setItem(TRIP_SNAPSHOT_KEY, JSON.stringify({ format: 'reiseplaner-trip-snapshot-v1', savedAt, data: createTextOnlyTripSnapshot() }));
+        snapshotSaveFailureNotified = false;
+        return savedAt;
+      } catch (e) {
+        console.warn('Text-Sicherung konnte nicht geschrieben werden:', e);
+        if (!snapshotSaveFailureNotified) {
+          snapshotSaveFailureNotified = true;
+          showToast('Zusätzliche Text-Sicherung nicht verfügbar. IndexedDB speichert weiter.', true);
+        }
+        return savedAt;
+      }
+    }
+
+    async function persistTripDataRecord(data, savedAt) {
+      const saved = await writeTripDataRecord(data, savedAt);
+      if (saved) {
+        try {
+          const snapshot = JSON.parse(localStorage.getItem(TRIP_SNAPSHOT_KEY) || 'null');
+          if (snapshot && snapshot.savedAt <= savedAt) localStorage.removeItem(TRIP_SNAPSHOT_KEY);
+        } catch {}
+      }
+      return saved;
+    }
+
+    async function persistTripData(savedAt = latestSnapshotSavedAt || Date.now()) {
       updateSaveStatus('saving');
-      const saved = await tripsSet('trip_data', tripData);
+      const saved = await persistTripDataRecord(tripData, savedAt);
       if (!saved) {
         updateSaveStatus('error');
         if (!saveFailureNotified) {
@@ -2228,17 +2274,41 @@ const DEFAULT_CHECKLIST = [
     }
 
     async function loadFromStorage() {
-      let saved = await tripsGet('trip_data');
-      if (!saved) { try { saved = JSON.parse(localStorage.getItem('reiseplaner_pro_pwa_data')); } catch {} }
-      if (saved) { tripData = saved; await migrateImagesToMediaStore(tripData.days); }
+      const storedRecord = await tripsGet('trip_data');
+      const dbRecord = storedRecord?.format === 'reiseplaner-trip-record-v1'
+        ? storedRecord
+        : (storedRecord ? { data: storedRecord, savedAt: 0 } : null);
+      let snapshot = null;
+      try {
+        const candidate = JSON.parse(localStorage.getItem(TRIP_SNAPSHOT_KEY) || 'null');
+        if (candidate?.format === 'reiseplaner-trip-snapshot-v1' && candidate.data && Number.isFinite(candidate.savedAt)) snapshot = candidate;
+      } catch (e) { console.warn('Text-Sicherung konnte nicht gelesen werden:', e); }
+      let savedRecord = dbRecord;
+      if (snapshot && (!dbRecord || snapshot.savedAt > dbRecord.savedAt)) savedRecord = snapshot;
+      if (!savedRecord) {
+        try {
+          const legacy = JSON.parse(localStorage.getItem('reiseplaner_pro_pwa_data'));
+          if (legacy) savedRecord = { data: legacy, savedAt: 0 };
+        } catch {}
+      }
+      if (savedRecord) {
+        latestSnapshotSavedAt = savedRecord.savedAt || 0;
+        tripData = savedRecord.data;
+        await migrateImagesToMediaStore(tripData.days);
+      }
       normalizeDataModel();
-      const persisted = saved ? await tripsSet('trip_data', tripData) : true;
-      syncUI(); updateFileStatus(null); updateSaveStatus(saved ? (persisted ? 'saved' : 'error') : 'ready');
+      const persistedAt = savedRecord ? (savedRecord.savedAt || latestSnapshotSavedAt || Date.now()) : 0;
+      latestSnapshotSavedAt = Math.max(latestSnapshotSavedAt, persistedAt);
+      const persisted = savedRecord ? await writeTripDataRecord(tripData, persistedAt) : true;
+      if (persisted && snapshot && snapshot.savedAt <= (savedRecord?.savedAt || latestSnapshotSavedAt)) {
+        try { localStorage.removeItem(TRIP_SNAPSHOT_KEY); } catch {}
+      }
+      syncUI(); updateFileStatus(null); updateSaveStatus(savedRecord ? (persisted ? 'saved' : 'error') : 'ready');
     }
 
     async function saveToFile(forceSaveAs) {
       await flushPendingSave(); await createRollingBackup();
-      const locallySaved = await tripsSet('trip_data', tripData);
+      const locallySaved = await persistTripDataRecord(tripData, writeTripSnapshot());
       if (!locallySaved) updateSaveStatus('error');
       const json = JSON.stringify(await buildExportPayload(), null, 2);
       const base = (tripData.title || '').trim().replace(/[^a-zA-Z0-9äöüÄÖÜß_-]/g, '_') || 'Planer';
@@ -2297,7 +2367,7 @@ const DEFAULT_CHECKLIST = [
     // Datei über das System-Teilen-Menü senden (z. B. Android -> OneDrive / an den PC); Fallback: Download
     async function shareTripFile() {
       await flushPendingSave(); await createRollingBackup();
-      const locallySaved = await tripsSet('trip_data', tripData);
+      const locallySaved = await persistTripDataRecord(tripData, writeTripSnapshot());
       if (!locallySaved) updateSaveStatus('error');
       const json = JSON.stringify(await buildExportPayload(), null, 2);
       const base = (tripData.title || '').trim().replace(/[^a-zA-Z0-9äöüÄÖÜß_-]/g, '_') || 'Planer';
@@ -2431,14 +2501,18 @@ const DEFAULT_CHECKLIST = [
       await flushPendingSave();
       await createRollingBackup();
       const previousTrip = tripData;
+      const previousSnapshot = readLocalSetting(TRIP_SNAPSHOT_KEY);
       try {
         await migrateImagesToMediaStore(candidate.days, true);
         tripData = candidate;
         normalizeDataModel();
-        const saved = await tripsSet('trip_data', tripData);
+        const saved = await persistTripDataRecord(tripData, writeTripSnapshot());
         if (!saved) throw new Error('Lokales Speichern fehlgeschlagen.');
       } catch (error) {
         tripData = previousTrip;
+        if (previousSnapshot === null) {
+          try { localStorage.removeItem(TRIP_SNAPSHOT_KEY); } catch {}
+        } else writeLocalSetting(TRIP_SNAPSHOT_KEY, previousSnapshot);
         return showAppAlert('Der Import wurde abgebrochen. Deine bisherige Reise bleibt geöffnet. ' + (error?.message || ''), 'Import fehlgeschlagen', 'danger');
       }
 
