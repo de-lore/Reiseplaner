@@ -24,6 +24,8 @@ const DEFAULT_CHECKLIST = [
     let currentLightboxList = [], currentLightboxIndex = 0, touchStartX = 0, touchStartY = 0;
     let unsavedChangesCount = 0, lastExportTimestamp = Date.now(), hasJsonSnapshot = false;
     let saveStatusState = 'ready', saveFailureNotified = false, storageQuotaWarning = false, storageQuotaWarned = false, lastStorageEstimateAt = 0;
+    let latestSnapshotSavedAt = 0, snapshotSaveFailureNotified = false;
+    const TRIP_SNAPSHOT_KEY = 'reiseplaner_pro_trip_snapshot_v1';
     const OFFLINE_READY_KEY = 'reiseplaner_pro_offline_ready_v1';
     let offlineAssetsReady = (() => { try { return localStorage.getItem(OFFLINE_READY_KEY) === 'true'; } catch { return false; } })();
     let offlineAssetsLabel = offlineAssetsReady ? 'Offline bereit' : 'Offline-Paket wird eingerichtet';
@@ -588,7 +590,10 @@ const DEFAULT_CHECKLIST = [
         applyBookingParse(text, geo, `PDF: ${file.name}`);
       } catch (err) {
         console.error('[PDF-Import]', err);
-        showAppAlert(`Das PDF konnte nicht gelesen werden: ${err.message || err}. Für den ersten Import wird eine Internetverbindung benötigt, damit PDF.js geladen werden kann.`, "PDF-Import fehlgeschlagen");
+        const recoveryHint = offlineAssetsReady
+          ? 'Das Offline-Paket ist bereit. Prüfe, ob die PDF-Datei lesbar ist.'
+          : 'PDF.js wird lokal geladen. Falls das Offline-Paket noch nicht bereit ist, öffne die App online, bis „Offline bereit“ angezeigt wird. Prüfe auch, ob die PDF-Datei lesbar ist.';
+        showAppAlert(`PDF-Import fehlgeschlagen: ${err.message || err}. ${recoveryHint}`, "PDF-Import fehlgeschlagen");
       } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = btnHtml; }
       }
@@ -697,6 +702,9 @@ const DEFAULT_CHECKLIST = [
 
     const tripsGet = k => dbOp(TRIPS_STORE, 'readonly', s => s.get(k), null);
     const tripsSet = (k, v) => dbOp(TRIPS_STORE, 'readwrite', s => s.put(v, k), false);
+    async function writeTripDataRecord(data, savedAt) {
+      return dbOp(TRIPS_STORE, 'readwrite', s => s.put({ format: 'reiseplaner-trip-record-v1', savedAt, data }, 'trip_data'), false);
+    }
     const mediaStorePut = async (id, blob, name, type, size) => {
       const saved = await dbOp(MEDIA_STORE, 'readwrite', s => s.put({ id, blob, name, type, size, createdAt: Date.now() }), false);
       if (saved) checkStorageCapacity(true);
@@ -813,6 +821,17 @@ const DEFAULT_CHECKLIST = [
     // --- LOGIK UNTERKÜNFTE & STATI ---
     const getLodgingsForDay = d => d && tripData.lodgings ? tripData.lodgings.filter(l => l.checkIn <= d && d < l.checkOut).sort((a, b) => Number(Boolean(a.secondary)) - Number(Boolean(b.secondary))) : [];
     const getLodgingForDay = d => getLodgingsForDay(d)[0] || null;
+    function promoteOrphanedSecondaryLodgings(lodgings = []) {
+      const primaries = lodgings.filter(lodging => !lodging.secondary);
+      for (const lodging of lodgings) {
+        if (!lodging.secondary) continue;
+        const hasPrimaryOverlap = primaries.some(primary => lodging.checkIn < primary.checkOut && primary.checkIn < lodging.checkOut);
+        if (!hasPrimaryOverlap) {
+          lodging.secondary = false;
+          primaries.push(lodging);
+        }
+      }
+    }
     const hasFixedLodging = day => (tripData.lodgings || []).some(l => l.checkIn <= day?.date && day?.date < l.checkOut && ['gebucht', 'bezahlt', 'reserviert'].includes((l.status || '').toLowerCase()));
     const isDayNoLodging = d => Boolean(d?.noLodgingNeeded);
     const isDayBooked = d => isDayNoLodging(d) || getLodgingsForDay(d?.date).some(l => ['gebucht', 'bezahlt', 'reserviert'].includes((l.status || '').toLowerCase()));
@@ -1028,6 +1047,7 @@ const DEFAULT_CHECKLIST = [
       }
       const idx = tripData.lodgings.findIndex(it => it.id === id);
       if (idx !== -1) tripData.lodgings[idx] = obj; else tripData.lodgings.push(obj);
+      promoteOrphanedSecondaryLodgings(tripData.lodgings);
 
       closeLodgingModal(); recordChangeForReminder(); saveToStorage();
       renderLodgingsTab(); renderDays(); updateStats();
@@ -1038,6 +1058,7 @@ const DEFAULT_CHECKLIST = [
       const id = document.getElementById('modalLodgingId').value;
       if (!id || !await showAppConfirm("Unterkunft wirklich löschen?", { title: "Löschen", variant: "danger", icon: "fa-trash-can" })) return;
       tripData.lodgings = (tripData.lodgings || []).filter(it => it.id !== id);
+      promoteOrphanedSecondaryLodgings(tripData.lodgings);
       closeLodgingModal(); recordChangeForReminder(); saveToStorage();
       renderLodgingsTab(); renderDays(); updateStats();
       showToast("Unterkunft entfernt");
@@ -1172,7 +1193,7 @@ const DEFAULT_CHECKLIST = [
             serviceWorkerPageReloaded = true;
             window.location.reload();
           });
-          navigator.serviceWorker.register('sw.js?v=2.70', { updateViaCache: 'none' })
+          navigator.serviceWorker.register('sw.js?v=2.74', { updateViaCache: 'none' })
             .then(registration => {
               // Prüfe den vorhandenen aktiven Worker sofort; ein Update darf offline warten.
               try { registration.update().catch(() => {}); } catch {}
@@ -1215,8 +1236,9 @@ const DEFAULT_CHECKLIST = [
     }
 
     function flushPendingSave() {
-      if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null; return persistTripData(); }
-      return Promise.resolve(true);
+      if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null; }
+      const savedAt = writeTripSnapshot();
+      return persistTripData(savedAt);
     }
 
     function setupLifecycleSaveFlush() {
@@ -2169,6 +2191,7 @@ const DEFAULT_CHECKLIST = [
       tripData.checklist = tripData.checklist || DEFAULT_CHECKLIST.map(t => ({ text: t, done: false }));
       tripData.lodgings = tripData.lodgings || [];
       tripData.lodgings = tripData.lodgings.map(lodging => ({ ...lodging, attachments: Array.isArray(lodging.attachments) ? lodging.attachments.filter(id => typeof id === 'string') : [] }));
+      promoteOrphanedSecondaryLodgings(tripData.lodgings);
       tripData.days = tripData.days || [];
 
       if (tripData.lodgings.length === 0 && tripData.days.some(d => d.lodging && (d.lodging.name || d.lodging.price))) {
@@ -2200,9 +2223,49 @@ const DEFAULT_CHECKLIST = [
       });
     }
 
-    async function persistTripData() {
+    function createTextOnlyTripSnapshot() {
+      const data = JSON.parse(JSON.stringify(tripData));
+      for (const day of data.days || []) {
+        day.images = (day.images || []).map(image => {
+          if (!image || typeof image !== 'object') return image;
+          const { data: _mediaData, ...metadata } = image;
+          return metadata;
+        });
+      }
+      return data;
+    }
+
+    function writeTripSnapshot() {
+      const savedAt = Math.max(Date.now(), latestSnapshotSavedAt + 1);
+      latestSnapshotSavedAt = savedAt;
+      try {
+        localStorage.setItem(TRIP_SNAPSHOT_KEY, JSON.stringify({ format: 'reiseplaner-trip-snapshot-v1', savedAt, data: createTextOnlyTripSnapshot() }));
+        snapshotSaveFailureNotified = false;
+        return savedAt;
+      } catch (e) {
+        console.warn('Text-Sicherung konnte nicht geschrieben werden:', e);
+        if (!snapshotSaveFailureNotified) {
+          snapshotSaveFailureNotified = true;
+          showToast('Zusätzliche Text-Sicherung nicht verfügbar. IndexedDB speichert weiter.', true);
+        }
+        return savedAt;
+      }
+    }
+
+    async function persistTripDataRecord(data, savedAt) {
+      const saved = await writeTripDataRecord(data, savedAt);
+      if (saved) {
+        try {
+          const snapshot = JSON.parse(localStorage.getItem(TRIP_SNAPSHOT_KEY) || 'null');
+          if (snapshot && snapshot.savedAt <= savedAt) localStorage.removeItem(TRIP_SNAPSHOT_KEY);
+        } catch {}
+      }
+      return saved;
+    }
+
+    async function persistTripData(savedAt = latestSnapshotSavedAt || Date.now()) {
       updateSaveStatus('saving');
-      const saved = await tripsSet('trip_data', tripData);
+      const saved = await persistTripDataRecord(tripData, savedAt);
       if (!saved) {
         updateSaveStatus('error');
         if (!saveFailureNotified) {
@@ -2228,17 +2291,41 @@ const DEFAULT_CHECKLIST = [
     }
 
     async function loadFromStorage() {
-      let saved = await tripsGet('trip_data');
-      if (!saved) { try { saved = JSON.parse(localStorage.getItem('reiseplaner_pro_pwa_data')); } catch {} }
-      if (saved) { tripData = saved; await migrateImagesToMediaStore(tripData.days); }
+      const storedRecord = await tripsGet('trip_data');
+      const dbRecord = storedRecord?.format === 'reiseplaner-trip-record-v1'
+        ? storedRecord
+        : (storedRecord ? { data: storedRecord, savedAt: 0 } : null);
+      let snapshot = null;
+      try {
+        const candidate = JSON.parse(localStorage.getItem(TRIP_SNAPSHOT_KEY) || 'null');
+        if (candidate?.format === 'reiseplaner-trip-snapshot-v1' && candidate.data && Number.isFinite(candidate.savedAt)) snapshot = candidate;
+      } catch (e) { console.warn('Text-Sicherung konnte nicht gelesen werden:', e); }
+      let savedRecord = dbRecord;
+      if (snapshot && (!dbRecord || snapshot.savedAt > dbRecord.savedAt)) savedRecord = snapshot;
+      if (!savedRecord) {
+        try {
+          const legacy = JSON.parse(localStorage.getItem('reiseplaner_pro_pwa_data'));
+          if (legacy) savedRecord = { data: legacy, savedAt: 0 };
+        } catch {}
+      }
+      if (savedRecord) {
+        latestSnapshotSavedAt = savedRecord.savedAt || 0;
+        tripData = savedRecord.data;
+        await migrateImagesToMediaStore(tripData.days);
+      }
       normalizeDataModel();
-      const persisted = saved ? await tripsSet('trip_data', tripData) : true;
-      syncUI(); updateFileStatus(null); updateSaveStatus(saved ? (persisted ? 'saved' : 'error') : 'ready');
+      const persistedAt = savedRecord ? (savedRecord.savedAt || latestSnapshotSavedAt || Date.now()) : 0;
+      latestSnapshotSavedAt = Math.max(latestSnapshotSavedAt, persistedAt);
+      const persisted = savedRecord ? await writeTripDataRecord(tripData, persistedAt) : true;
+      if (persisted && snapshot && snapshot.savedAt <= (savedRecord?.savedAt || latestSnapshotSavedAt)) {
+        try { localStorage.removeItem(TRIP_SNAPSHOT_KEY); } catch {}
+      }
+      syncUI(); updateFileStatus(null); updateSaveStatus(savedRecord ? (persisted ? 'saved' : 'error') : 'ready');
     }
 
     async function saveToFile(forceSaveAs) {
       await flushPendingSave(); await createRollingBackup();
-      const locallySaved = await tripsSet('trip_data', tripData);
+      const locallySaved = await persistTripDataRecord(tripData, writeTripSnapshot());
       if (!locallySaved) updateSaveStatus('error');
       const json = JSON.stringify(await buildExportPayload(), null, 2);
       const base = (tripData.title || '').trim().replace(/[^a-zA-Z0-9äöüÄÖÜß_-]/g, '_') || 'Planer';
@@ -2297,7 +2384,7 @@ const DEFAULT_CHECKLIST = [
     // Datei über das System-Teilen-Menü senden (z. B. Android -> OneDrive / an den PC); Fallback: Download
     async function shareTripFile() {
       await flushPendingSave(); await createRollingBackup();
-      const locallySaved = await tripsSet('trip_data', tripData);
+      const locallySaved = await persistTripDataRecord(tripData, writeTripSnapshot());
       if (!locallySaved) updateSaveStatus('error');
       const json = JSON.stringify(await buildExportPayload(), null, 2);
       const base = (tripData.title || '').trim().replace(/[^a-zA-Z0-9äöüÄÖÜß_-]/g, '_') || 'Planer';
@@ -2431,14 +2518,18 @@ const DEFAULT_CHECKLIST = [
       await flushPendingSave();
       await createRollingBackup();
       const previousTrip = tripData;
+      const previousSnapshot = readLocalSetting(TRIP_SNAPSHOT_KEY);
       try {
         await migrateImagesToMediaStore(candidate.days, true);
         tripData = candidate;
         normalizeDataModel();
-        const saved = await tripsSet('trip_data', tripData);
+        const saved = await persistTripDataRecord(tripData, writeTripSnapshot());
         if (!saved) throw new Error('Lokales Speichern fehlgeschlagen.');
       } catch (error) {
         tripData = previousTrip;
+        if (previousSnapshot === null) {
+          try { localStorage.removeItem(TRIP_SNAPSHOT_KEY); } catch {}
+        } else writeLocalSetting(TRIP_SNAPSHOT_KEY, previousSnapshot);
         return showAppAlert('Der Import wurde abgebrochen. Deine bisherige Reise bleibt geöffnet. ' + (error?.message || ''), 'Import fehlgeschlagen', 'danger');
       }
 
@@ -2551,7 +2642,6 @@ const DEFAULT_CHECKLIST = [
 
       const today = getTodayIso(); let matches = 0;
       tripData.days.forEach((day, idx) => {
-        const l = getLodgingForDay(day.date);
         const fMap = {
           all: true, booked_lodging: isDayBooked(day), open_lodging: !isDayBooked(day) && !isDayNoLodging(day),
           booked_flights: day.transports?.some(t => isFlight(t) && isStatusFixed(t.costStatus)),
@@ -2562,7 +2652,8 @@ const DEFAULT_CHECKLIST = [
         if (!fMap[currentFilter]) return;
 
         if (searchQuery) {
-          const hay = [day.location, l?.name, l?.address, day.notes, ...(day.transports || []).map(t => `${t.title} ${t.hint}`), ...(day.activities || []).map(a => `${a.title} ${a.hint}`), ...(day.images || []).map(i => i.name)].join(' ').toLowerCase();
+          const lodgingSearchFields = getLodgingsForDay(day.date).flatMap(lodging => [lodging.name, lodging.address, lodging.notes]);
+          const hay = [day.location, ...lodgingSearchFields, day.notes, ...(day.transports || []).map(t => `${t.title} ${t.hint}`), ...(day.activities || []).map(a => `${a.title} ${a.hint}`), ...(day.images || []).map(i => i.name)].join(' ').toLowerCase();
           if (!hay.includes(searchQuery)) return;
         }
 
@@ -2839,11 +2930,11 @@ const DEFAULT_CHECKLIST = [
           </div>
 
           <div class="flex flex-1 min-w-[190px] flex-wrap items-center gap-1 sm:gap-1.5">
-            <button type="button" title="Tag löschen" aria-label="Tag löschen" data-action="delete-day" data-day-index="${index}" class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-800 text-rose-600 hover:bg-rose-50 dark:bg-slate-800 dark:text-rose-300 dark:hover:text-rose-200 dark:hover:bg-rose-950/50 flex items-center justify-center no-print"><i class="fa-solid fa-trash-can text-xs pointer-events-none"></i></button>
-            <button type="button" title="Tag einfügen" aria-label="Tag einfügen" data-action="insert-day" data-day-index="${index}" class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-indigo-600 hover:bg-indigo-50 dark:bg-slate-800 dark:text-indigo-300 dark:hover:text-indigo-200 dark:hover:bg-indigo-950/60 flex items-center justify-center no-print"><i class="fa-solid fa-calendar-plus text-xs pointer-events-none"></i></button>
+            <button type="button" title="Tag löschen" aria-label="Tag löschen" data-action="delete-day" data-day-index="${index}" class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-rose-200 dark:border-rose-800 text-rose-600 hover:bg-rose-50 dark:text-rose-300 dark:hover:text-rose-200 dark:hover:bg-rose-950/50 flex items-center justify-center no-print"><i class="fa-solid fa-trash-can text-xs pointer-events-none"></i></button>
+            <button type="button" title="Tag einfügen" aria-label="Tag einfügen" data-action="insert-day" data-day-index="${index}" class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-indigo-600 hover:bg-indigo-50 dark:text-indigo-300 dark:hover:text-indigo-200 dark:hover:bg-indigo-950/60 flex items-center justify-center no-print"><i class="fa-solid fa-calendar-plus text-xs pointer-events-none"></i></button>
             <button type="button" title="Tag nach oben tauschen" aria-label="Tag nach oben tauschen" data-action="swap-day-prev" data-day-index="${index}" ${!canSwapPrev ? 'disabled' : ''} class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center transition no-print ${canSwapPrev ? 'text-slate-600 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400' : 'text-slate-300 dark:text-slate-600 cursor-not-allowed'}"><i class="fa-solid fa-arrow-up text-xs pointer-events-none"></i></button>
             <button type="button" title="Tag nach unten tauschen" aria-label="Tag nach unten tauschen" data-action="swap-day-next" data-day-index="${index}" ${!canSwapNext ? 'disabled' : ''} class="day-action-button w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center transition no-print ${canSwapNext ? 'text-slate-600 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400' : 'text-slate-300 dark:text-slate-600 cursor-not-allowed'}"><i class="fa-solid fa-arrow-down text-xs pointer-events-none"></i></button>
-            <button type="button" title="Tagesansicht zuklappen" aria-label="Tagesansicht zuklappen" data-action="toggle-collapse" data-day-index="${index}" class="day-action-button ml-auto w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-slate-700 hover:bg-slate-100 hover:text-slate-900 dark:bg-slate-800 dark:text-slate-300 dark:hover:text-white dark:hover:bg-slate-700 flex items-center justify-center no-print"><i class="fa-solid fa-chevron-up text-xs pointer-events-none"></i></button>
+            <button type="button" title="Tagesansicht zuklappen" aria-label="Tagesansicht zuklappen" data-action="toggle-collapse" data-day-index="${index}" class="day-action-button ml-auto w-9 h-9 sm:w-8 sm:h-8 shrink-0 rounded-lg sm:rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-slate-700 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white dark:hover:bg-slate-700 flex items-center justify-center no-print"><i class="fa-solid fa-chevron-up text-xs pointer-events-none"></i></button>
           </div>
 
           <div class="w-full min-w-0">
@@ -2950,11 +3041,11 @@ const DEFAULT_CHECKLIST = [
         const action = actionEl.getAttribute('data-action');
         const dayIdx = Number.parseInt(actionEl.getAttribute('data-day-index'), 10);
         const itemIdx = Number.parseInt(actionEl.getAttribute('data-item-index'), 10);
-        if (action === 'open-lightbox' && Number.isInteger(dayIdx)) openLightbox(actionEl.getAttribute('data-media-id'), dayIdx);
-        else if (action === 'open-pdf') openPdfAttachment(actionEl.getAttribute('data-media-id'), actionEl.getAttribute('data-file-name'));
-        else if (action === 'rename-attachment' && Number.isInteger(dayIdx) && Number.isInteger(itemIdx)) renameDayAttachment(dayIdx, itemIdx);
-        else if (action === 'delete-attachment' && Number.isInteger(dayIdx) && Number.isInteger(itemIdx)) deleteDayAttachment(dayIdx, itemIdx);
-        else if (action !== 'edit-lodging') return;
+        if (action === 'open-lightbox' && Number.isInteger(dayIdx)) { openLightbox(actionEl.getAttribute('data-media-id'), dayIdx); return; }
+        if (action === 'open-pdf') { openPdfAttachment(actionEl.getAttribute('data-media-id'), actionEl.getAttribute('data-file-name')); return; }
+        if (action === 'rename-attachment' && Number.isInteger(dayIdx) && Number.isInteger(itemIdx)) { renameDayAttachment(dayIdx, itemIdx); return; }
+        if (action === 'delete-attachment' && Number.isInteger(dayIdx) && Number.isInteger(itemIdx)) { deleteDayAttachment(dayIdx, itemIdx); return; }
+        if (action !== 'edit-lodging') return;
         const id = actionEl.getAttribute('data-lodging-id');
         if (id) openLodgingModal(id);
       });
@@ -3250,6 +3341,7 @@ const DEFAULT_CHECKLIST = [
       let grand = 0, grandPaid = 0, sLodg = 0, sTr = 0, sAct = 0;
 
       (tripData.lodgings || []).forEach(l => {
+        if (l.secondary) return;
         const c = parseFlexibleNumber(l.totalPrice);
         sLodg += c; grand += c;
         if (['gebucht', 'bezahlt'].includes((l.status || '').toLowerCase())) grandPaid += c;
